@@ -52,9 +52,153 @@ cfg_if! {
         }
     } else {
         fn compile_error(_span: Span, msg: &str) {
-            panic!("{}.  More information may be available when mockall is built with the \"nightly\" feature.", msg);
+            panic!("{msg}.  More information may be available when mockall is built with the \"nightly\" feature.");
         }
     }
+}
+
+/// Does this Attribute represent Mockall's "concretize" pseudo-attribute?
+fn is_concretize(attr: &Attribute) -> bool {
+    if attr.path().segments.last().unwrap().ident == "concretize" {
+        true
+    } else if attr.path().is_ident("cfg_attr") {
+        match &attr.meta {
+            Meta::List(ml) => {
+                ml.tokens.to_string().contains("concretize")
+            },
+            // cfg_attr should always contain a list
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// replace generic arguments with concrete trait object arguments
+fn concretize_args(gen: &Generics, args: &Punctuated<FnArg, Token![,]>) ->
+    (Generics, Vec<FnArg>, Vec<TokenStream>)
+{
+    let mut hm = HashMap::default();
+
+    let mut save_types = |ident: &Ident, tpb: &Punctuated<TypeParamBound, Token![+]>| {
+        if !tpb.is_empty() {
+            if let Ok(newty) = parse2::<Type>(quote!(&(dyn #tpb))) {
+                // substitute T arguments
+                let subst_ty: Type = parse2(quote!(#ident)).unwrap();
+                hm.insert(subst_ty, (newty.clone(), None));
+
+                // substitute &T arguments
+                let subst_ty: Type = parse2(quote!(&#ident)).unwrap();
+                hm.insert(subst_ty, (newty, None));
+            } else {
+                compile_error(tpb.span(),
+                    "Type cannot be made into a trait object");
+            }
+
+            if let Ok(newty) = parse2::<Type>(quote!(&mut (dyn #tpb))) {
+                // substitute &mut T arguments
+                let subst_ty: Type = parse2(quote!(&mut #ident)).unwrap();
+                hm.insert(subst_ty, (newty, None));
+            } else {
+                compile_error(tpb.span(),
+                    "Type cannot be made into a trait object");
+            }
+
+            // I wish we could substitute &[T] arguments.  But there's no way
+            // for the mock method to turn &[T] into &[&dyn T].
+            if let Ok(newty) = parse2::<Type>(quote!(&[&(dyn #tpb)])) {
+                let subst_ty: Type = parse2(quote!(&[#ident])).unwrap();
+                hm.insert(subst_ty, (newty, Some(tpb.clone())));
+            } else {
+                compile_error(tpb.span(),
+                    "Type cannot be made into a trait object");
+            }
+        }
+    };
+
+    for g in gen.params.iter() {
+        if let GenericParam::Type(tp) = g {
+            save_types(&tp.ident, &tp.bounds);
+            // else there had better be a where clause
+        }
+    }
+    if let Some(wc) = &gen.where_clause {
+        for pred in wc.predicates.iter() {
+            if let WherePredicate::Type(pt) = pred {
+                let bounded_ty = &pt.bounded_ty;
+                if let Ok(ident) = parse2::<Ident>(quote!(#bounded_ty)) {
+                    save_types(&ident, &pt.bounds);
+                } else {
+                    // We can't yet handle where clauses this complicated
+                }
+            }
+        }
+    }
+
+    let outg = Generics {
+        lt_token: None,
+        gt_token: None,
+        params: Punctuated::new(),
+        where_clause: None
+    };
+    let outargs: Vec<FnArg> = args.iter().map(|arg| {
+        if let FnArg::Typed(pt) = arg {
+            let mut immutable_pt = pt.clone();
+            demutify_arg(&mut immutable_pt);
+            if let Some((newty, _)) = hm.get(&pt.ty) {
+                FnArg::Typed(PatType {
+                    attrs: Vec::default(),
+                    pat: immutable_pt.pat,
+                    colon_token: pt.colon_token,
+                    ty: Box::new(newty.clone())
+                })
+            } else {
+                FnArg::Typed(PatType {
+                    attrs: Vec::default(),
+                    pat: immutable_pt.pat,
+                    colon_token: pt.colon_token,
+                    ty: pt.ty.clone()
+                })
+            }
+        } else {
+            arg.clone()
+        }
+    }).collect();
+
+    // Finally, Reference any concretizing arguments
+    // use filter_map to remove the &self argument
+    let call_exprs = args.iter().filter_map(|arg| {
+        match arg {
+            FnArg::Typed(pt) => {
+                let mut pt2 = pt.clone();
+                demutify_arg(&mut pt2);
+                let pat = &pt2.pat;
+                if pat_is_self(pat) {
+                    None
+                } else if let Some((_, newbound)) = hm.get(&pt.ty) {
+                    if let Type::Reference(tr) = &*pt.ty {
+                        if let Type::Slice(_ts) = &*tr.elem {
+                            // Assume _ts is the generic type or we wouldn't be
+                            // here
+                            Some(quote!(
+                                &(0..#pat.len())
+                                .map(|__mockall_i| &#pat[__mockall_i] as &(dyn #newbound))
+                                .collect::<Vec<_>>()
+                            ))
+                        } else {
+                            Some(quote!(#pat))
+                        }
+                    } else {
+                        Some(quote!(&#pat))
+                    }
+                } else {
+                    Some(quote!(#pat))
+                }
+            },
+            FnArg::Receiver(_) => None,
+        }
+    }).collect();
+    (outg, outargs, call_exprs)
 }
 
 fn deanonymize_lifetime(lt: &mut Lifetime) {
@@ -115,6 +259,7 @@ fn deanonymize(literal_type: &mut Type) {
                 match tpb {
                     TypeParamBound::Trait(tb) => deanonymize_path(&mut tb.path),
                     TypeParamBound::Lifetime(lt) => deanonymize_lifetime(lt),
+                    _ => ()
                 }
             }
         },
@@ -392,8 +537,8 @@ fn deselfify_path(path: &mut Path, actual: &Ident, generics: &Generics) {
                 match arg {
                     GenericArgument::Type(ty) =>
                         deselfify(ty, actual, generics),
-                    GenericArgument::Binding(b) =>
-                        deselfify(&mut b.ty, actual, generics),
+                    GenericArgument::AssocType(at) =>
+                        deselfify(&mut at.ty, actual, generics),
                     _ => /* Nothing to do */(),
                 }
             }
@@ -469,8 +614,13 @@ fn deselfify_args(
     generics: &Generics)
 {
     for arg in args.iter_mut() {
-        if let FnArg::Typed(pt) = arg {
-            deselfify(pt.ty.as_mut(), actual, generics)
+        match arg {
+            FnArg::Receiver(r) => {
+                if r.colon_token.is_some() {
+                    deselfify(r.ty.as_mut(), actual, generics)
+                }
+            },
+            FnArg::Typed(pt) => deselfify(pt.ty.as_mut(), actual, generics)
         }
     }
 }
@@ -494,6 +644,7 @@ fn find_lifetimes_in_tpb(bound: &TypeParamBound) -> HashSet<Lifetime> {
         TypeParamBound::Trait(tb) => {
             ret.extend(find_lifetimes_in_path(&tb.path));
         },
+        _ => ()
     };
     ret
 }
@@ -510,15 +661,16 @@ fn find_lifetimes_in_path(path: &Path) -> HashSet<Lifetime> {
                     GenericArgument::Type(ty) => {
                         ret.extend(find_lifetimes(ty));
                     },
-                    GenericArgument::Binding(b) => {
-                        ret.extend(find_lifetimes(&b.ty));
+                    GenericArgument::AssocType(at) => {
+                        ret.extend(find_lifetimes(&at.ty));
                     },
                     GenericArgument::Constraint(c) => {
                         for bound in c.bounds.iter() {
                             ret.extend(find_lifetimes_in_tpb(bound));
                         }
                     },
-                    GenericArgument::Const(_) => ()
+                    GenericArgument::Const(_) => (),
+                    _ => ()
                 }
             }
         }
@@ -609,10 +761,12 @@ impl<'a> AttrFormatter<'a> {
     #[allow(clippy::if_same_then_else)]
     fn format(&mut self) -> Vec<Attribute> {
         self.attrs.iter()
-            .cloned()
             .filter(|attr| {
-                let i = attr.path.get_ident();
-                if i.is_none() {
+                let i = attr.path().segments.last().map(|ps| &ps.ident);
+                if is_concretize(attr) {
+                    // Internally used attribute.  Never emit.
+                    false
+                } else if i.is_none() {
                     false
                 } else if *i.as_ref().unwrap() == "derive" {
                     // We can't usefully derive any traits.  Ignore them
@@ -626,10 +780,15 @@ impl<'a> AttrFormatter<'a> {
                     // ignore this attribute.
                     // https://docs.rs/tracing/0.1.23/tracing/attr.instrument.html
                     false
+                } else if *i.as_ref().unwrap() == "link_name" {
+                    // This shows up sometimes when mocking ffi functions.  We
+                    // must not emit it on anything that isn't an ffi definition
+                    false
                 } else {
                     true
                 }
-            }).collect()
+            }).cloned()
+            .collect()
     }
 }
 
@@ -653,8 +812,8 @@ fn supersuperfy_path(path: &mut Path, levels: usize) -> usize {
                         GenericArgument::Type(ref mut ty) => {
                             *ty = supersuperfy(ty, levels);
                         },
-                        GenericArgument::Binding(ref mut binding) => {
-                            binding.ty = supersuperfy(&binding.ty, levels);
+                        GenericArgument::AssocType(ref mut at) => {
+                            at.ty = supersuperfy(&at.ty, levels);
                         },
                         GenericArgument::Constraint(ref mut constraint) => {
                             supersuperfy_bounds(&mut constraint.bounds, levels);
@@ -820,9 +979,9 @@ fn gen_mock_ident(ident: &Ident) -> Ident {
 /// "__mock_Foo"
 fn gen_mod_ident(struct_: &Ident, trait_: Option<&Ident>) -> Ident {
     if let Some(t) = trait_ {
-        format_ident!("__mock_{}_{}", struct_, t)
+        format_ident!("__mock_{struct_}_{}", t)
     } else {
-        format_ident!("__mock_{}", struct_)
+        format_ident!("__mock_{struct_}")
     }
 }
 
@@ -848,7 +1007,6 @@ fn merge_generics(x: &Generics, y: &Generics) -> Generics {
         match (x, y) {
             (Type(xpt), Type(ypt)) => xpt.bounded_ty == ypt.bounded_ty,
             (Lifetime(xpl), Lifetime(ypl)) => xpl.lifetime == ypl.lifetime,
-            (Eq(xeq), Eq(yeq)) => xeq.lhs_ty == yeq.lhs_ty,
             _ => false
         }
     }
@@ -921,14 +1079,20 @@ fn merge_generics(x: &Generics, y: &Generics) -> Generics {
     out
 }
 
+fn lifetimes_to_generic_params(lv: &Punctuated<LifetimeParam, Token![,]>)
+    -> Punctuated<GenericParam, Token![,]>
+{
+    lv.iter()
+        .map(|lt| GenericParam::Lifetime(lt.clone()))
+        .collect()
+}
+
 /// Transform a Vec of lifetimes into a Generics
-fn lifetimes_to_generics(lv: &Punctuated<LifetimeDef, Token![,]>)-> Generics {
+fn lifetimes_to_generics(lv: &Punctuated<LifetimeParam, Token![,]>)-> Generics {
     if lv.is_empty() {
             Generics::default()
     } else {
-        let params = lv.iter()
-            .map(|lt| GenericParam::Lifetime(lt.clone()))
-            .collect();
+        let params = lifetimes_to_generic_params(lv);
         Generics {
             lt_token: Some(Token![<](lv[0].span())),
             gt_token: Some(Token![>](lv[0].span())),
@@ -946,8 +1110,8 @@ fn split_lifetimes(
     args: &[FnArg],
     rt: &ReturnType)
     -> (Generics,
-        Punctuated<LifetimeDef, token::Comma>,
-        Punctuated<LifetimeDef, token::Comma>)
+        Punctuated<LifetimeParam, token::Comma>,
+        Punctuated<LifetimeParam, token::Comma>)
 {
     if generics.lt_token.is_none() {
         return (generics, Default::default(), Default::default());
@@ -1041,14 +1205,14 @@ fn expectation_visibility(vis: &Visibility, levels: usize)
             // self => in super::super
             // in anything_else => super::super::anything_else
             if vr.path.segments.first().unwrap().ident == "crate" {
-                vr.clone().into()
+                Visibility::Restricted(vr.clone())
             } else {
                 let mut out = vr.clone();
                 out.in_token = Some(in_token);
                 for _ in 0..levels {
                     out.path.segments.insert(0, super_token.into());
                 }
-                out.into()
+                Visibility::Restricted(out)
             }
         },
         _ => vis.clone()
@@ -1069,7 +1233,7 @@ fn mock_it<M: Into<MockableItem>>(inputs: M) -> TokenStream
     let mock = MockItem::from(mockable);
     let ts = mock.into_token_stream();
     if env::var("MOCKALL_DEBUG").is_ok() {
-        println!("{}", ts);
+        println!("{ts}");
     }
     ts
 }
@@ -1095,6 +1259,16 @@ fn do_mock(input: TokenStream) -> TokenStream
         }
     }
     do_mock_once(input)
+}
+
+#[proc_macro_attribute]
+pub fn concretize(
+    _attrs: proc_macro::TokenStream,
+    input: proc_macro::TokenStream) -> proc_macro::TokenStream
+{
+    // Do nothing.  This "attribute" is processed as text by the real proc
+    // macros.
+    input
 }
 
 #[proc_macro]
@@ -1163,7 +1337,7 @@ mod mock {
 
     #[test]
     fn inherent_method_visibility() {
-        let code = r#"
+        let code = "
             Foo {
                 fn foo(&self);
                 pub fn bar(&self);
@@ -1171,7 +1345,7 @@ mod mock {
                 pub(super) fn bean(&self);
                 pub(in crate::outer) fn boom(&self);
             }
-        "#;
+        ";
         let ts = proc_macro2::TokenStream::from_str(code).unwrap();
         let output = do_mock(ts).to_string();
         assert_not_contains(&output, quote!(pub fn foo));
@@ -1192,7 +1366,7 @@ mod mock {
 
     #[test]
     fn specific_impl() {
-        let code = r#"
+        let code = "
             pub Foo<T: 'static> {}
             impl Bar for Foo<u32> {
                 fn bar(&self);
@@ -1200,7 +1374,7 @@ mod mock {
             impl Bar for Foo<i32> {
                 fn bar(&self);
             }
-        "#;
+        ";
         let ts = proc_macro2::TokenStream::from_str(code).unwrap();
         let output = do_mock(ts).to_string();
         assert_contains(&output, quote!(impl Bar for MockFoo<u32>));
@@ -1229,12 +1403,12 @@ mod automock {
 
     #[test]
     fn doc_comments() {
-        let code = r#"
+        let code = "
             mod foo {
                 /// Function docs
                 pub fn bar() { unimplemented!() }
             }
-        "#;
+        ";
         let ts = proc_macro2::TokenStream::from_str(code).unwrap();
         let attrs_ts = proc_macro2::TokenStream::from_str("").unwrap();
         let output = do_automock(attrs_ts, ts).to_string();
@@ -1243,14 +1417,14 @@ mod automock {
 
     #[test]
     fn method_visibility() {
-        let code = r#"
+        let code = "
         impl Foo {
             fn foo(&self) {}
             pub fn bar(&self) {}
             pub(super) fn baz(&self) {}
             pub(crate) fn bang(&self) {}
             pub(in super::x) fn bean(&self) {}
-        }"#;
+        }";
         let ts = proc_macro2::TokenStream::from_str(code).unwrap();
         let attrs_ts = proc_macro2::TokenStream::from_str("").unwrap();
         let output = do_automock(attrs_ts, ts).to_string();
@@ -1271,7 +1445,7 @@ mod automock {
     #[test]
     #[should_panic(expected = "can only mock inline modules")]
     fn external_module() {
-        let code = r#"mod foo;"#;
+        let code = "mod foo;";
         let ts = proc_macro2::TokenStream::from_str(code).unwrap();
         let attrs_ts = proc_macro2::TokenStream::from_str("").unwrap();
         do_automock(attrs_ts, ts).to_string();
@@ -1279,13 +1453,121 @@ mod automock {
 
     #[test]
     fn trait_visibility() {
-        let code = r#"
+        let code = "
         pub(super) trait Foo {}
-        "#;
+        ";
         let attrs_ts = proc_macro2::TokenStream::from_str("").unwrap();
         let ts = proc_macro2::TokenStream::from_str(code).unwrap();
         let output = do_automock(attrs_ts, ts).to_string();
         assert_contains(&output, quote!(pub ( super ) struct MockFoo));
+    }
+}
+
+mod concretize_args {
+    use super::*;
+
+    fn check_concretize(
+        sig: TokenStream,
+        expected_inputs: &[TokenStream],
+        expected_call_exprs: &[TokenStream])
+    {
+        let f: Signature = parse2(sig).unwrap();
+        let (generics, inputs, call_exprs) =
+            concretize_args(&f.generics, &f.inputs);
+        assert!(generics.params.is_empty());
+        assert_eq!(inputs.len(), expected_inputs.len());
+        assert_eq!(call_exprs.len(), expected_call_exprs.len());
+        for i in 0..inputs.len() {
+            let actual = &inputs[i];
+            let exp = &expected_inputs[i];
+            assert_eq!(quote!(#actual).to_string(), quote!(#exp).to_string());
+        }
+        for i in 0..call_exprs.len() {
+            let actual = &call_exprs[i];
+            let exp = &expected_call_exprs[i];
+            assert_eq!(quote!(#actual).to_string(), quote!(#exp).to_string());
+        }
+    }
+
+    #[test]
+    fn bystanders() {
+        check_concretize(
+            quote!(fn foo<P: AsRef<Path>>(x: i32, p: P, y: &f64)),
+            &[quote!(x: i32), quote!(p: &(dyn AsRef<Path>)), quote!(y: &f64)],
+            &[quote!(x), quote!(&p), quote!(y)]
+        );
+    }
+
+    #[test]
+    fn multi_bounds() {
+        check_concretize(
+            quote!(fn foo<P: AsRef<String> + AsMut<String>>(p: P)),
+            &[quote!(p: &(dyn AsRef<String> + AsMut<String>))],
+            &[quote!(&p)]
+        );
+    }
+
+    #[test]
+    fn mutable_reference_arg() {
+        check_concretize(
+            quote!(fn foo<P: AsMut<Path>>(p: &mut P)),
+            &[quote!(p: &mut (dyn AsMut<Path>))],
+            &[quote!(p)]
+        );
+    }
+
+    #[test]
+    fn mutable_reference_multi_bounds() {
+        check_concretize(
+            quote!(fn foo<P: AsRef<String> + AsMut<String>>(p: &mut P)),
+            &[quote!(p: &mut (dyn AsRef<String> + AsMut<String>))],
+            &[quote!(p)]
+        );
+    }
+
+    #[test]
+    fn reference_arg() {
+        check_concretize(
+            quote!(fn foo<P: AsRef<Path>>(p: &P)),
+            &[quote!(p: &(dyn AsRef<Path>))],
+            &[quote!(p)]
+        );
+    }
+
+    #[test]
+    fn simple() {
+        check_concretize(
+            quote!(fn foo<P: AsRef<Path>>(p: P)),
+            &[quote!(p: &(dyn AsRef<Path>))],
+            &[quote!(&p)]
+        );
+    }
+
+    #[test]
+    fn slice() {
+        check_concretize(
+            quote!(fn foo<P: AsRef<Path>>(p: &[P])),
+            &[quote!(p: &[&(dyn AsRef<Path>)])],
+            &[quote!(&(0..p.len()).map(|__mockall_i| &p[__mockall_i] as &(dyn AsRef<Path>)).collect::<Vec<_>>())]
+        );
+    }
+
+    #[test]
+    fn slice_with_multi_bounds() {
+        check_concretize(
+            quote!(fn foo<P: AsRef<Path> + AsMut<String>>(p: &[P])),
+            &[quote!(p: &[&(dyn AsRef<Path> + AsMut<String>)])],
+            &[quote!(&(0..p.len()).map(|__mockall_i| &p[__mockall_i] as &(dyn AsRef<Path> + AsMut<String>)).collect::<Vec<_>>())]
+        );
+    }
+
+    #[test]
+    fn where_clause() {
+        check_concretize(
+            quote!(fn foo<P>(p: P) where P: AsRef<Path>),
+            &[quote!(p: &(dyn AsRef<Path>))],
+            &[quote!(&p)]
+        );
     }
 }
 
@@ -1363,6 +1645,15 @@ mod deselfify {
     }
 
     #[test]
+    fn arc() {
+        check_deselfify(
+            quote!(Arc<Self>),
+            quote!(Foo),
+            quote!(),
+            quote!(Arc<Foo>)
+        );
+    }
+    #[test]
     fn future() {
         check_deselfify(
             quote!(Box<dyn Future<Output=Self>>),
@@ -1409,11 +1700,11 @@ mod dewhereselfify {
 
     #[test]
     fn lifetime() {
-        let mut meth: ImplItemMethod = parse2(quote!(
-                fn foo<'a>(&self) where 'a: 'static, Self: Sized;
+        let mut meth: ImplItemFn = parse2(quote!(
+                fn foo<'a>(&self) where 'a: 'static, Self: Sized {}
         )).unwrap();
-        let expected: ImplItemMethod = parse2(quote!(
-                fn foo<'a>(&self) where 'a: 'static;
+        let expected: ImplItemFn = parse2(quote!(
+                fn foo<'a>(&self) where 'a: 'static {}
         )).unwrap();
         dewhereselfify(&mut meth.sig.generics);
         assert_eq!(meth, expected);
@@ -1421,11 +1712,11 @@ mod dewhereselfify {
 
     #[test]
     fn normal_method() {
-        let mut meth: ImplItemMethod = parse2(quote!(
-                fn foo(&self) where Self: Sized;
+        let mut meth: ImplItemFn = parse2(quote!(
+                fn foo(&self) where Self: Sized {}
         )).unwrap();
-        let expected: ImplItemMethod = parse2(quote!(
-                fn foo(&self);
+        let expected: ImplItemFn = parse2(quote!(
+                fn foo(&self) {}
         )).unwrap();
         dewhereselfify(&mut meth.sig.generics);
         assert_eq!(meth, expected);
@@ -1433,11 +1724,11 @@ mod dewhereselfify {
 
     #[test]
     fn with_real_generics() {
-        let mut meth: ImplItemMethod = parse2(quote!(
-                fn foo<T>(&self, t: T) where Self: Sized, T: Copy;
+        let mut meth: ImplItemFn = parse2(quote!(
+                fn foo<T>(&self, t: T) where Self: Sized, T: Copy {}
         )).unwrap();
-        let expected: ImplItemMethod = parse2(quote!(
-                fn foo<T>(&self, t: T) where T: Copy;
+        let expected: ImplItemFn = parse2(quote!(
+                fn foo<T>(&self, t: T) where T: Copy {}
         )).unwrap();
         dewhereselfify(&mut meth.sig.generics);
         assert_eq!(meth, expected);

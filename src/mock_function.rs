@@ -58,10 +58,14 @@ fn destrify(ty: &mut Type) {
         let osstring_ty: Type = parse2(quote!(::std::ffi::OsString)).unwrap();
 
         match tr.elem.as_ref() {
-            Type::Path(ref path) if *path == cstr_ty => *tr.elem = cstring_ty,
-            Type::Path(ref path) if *path == osstr_ty => *tr.elem = osstring_ty,
-            Type::Path(ref path) if *path == path_ty => *tr.elem = pathbuf_ty,
-            Type::Path(ref path) if *path == str_ty => *tr.elem = string_ty,
+            Type::Path(ref path) if *path == cstr_ty =>
+                *tr.elem = cstring_ty,
+            Type::Path(ref path) if *path == osstr_ty =>
+                *tr.elem = osstring_ty,
+            Type::Path(ref path) if *path == path_ty =>
+                *tr.elem = pathbuf_ty,
+            Type::Path(ref path) if *path == str_ty =>
+                *tr.elem = string_ty,
             Type::Slice(ts) => {
                 let inner = (*ts.elem).clone();
                 let mut segments = Punctuated::new();
@@ -70,22 +74,24 @@ fn destrify(ty: &mut Type) {
                 let mut v: PathSegment = format_ident!("Vec").into();
                 let mut abga_args = Punctuated::new();
                 abga_args.push(GenericArgument::Type(inner));
-                v.arguments = PathArguments::AngleBracketed(AngleBracketedGenericArguments {
-                    colon2_token: None,
-                    lt_token: Token![<](Span::call_site()),
-                    args: abga_args,
-                    gt_token: Token![>](Span::call_site()),
-                });
+                v.arguments = PathArguments::AngleBracketed(
+                    AngleBracketedGenericArguments {
+                        colon2_token: None,
+                        lt_token: Token![<](Span::call_site()),
+                        args: abga_args,
+                        gt_token: Token![>](Span::call_site()),
+                    }
+                );
                 segments.push(v);
 
                 *tr.elem = Type::Path(TypePath {
                     qself: None,
                     path: Path {
                         leading_colon: Some(Token![::](Span::call_site())),
-                        segments,
-                    },
+                        segments
+                    }
                 });
-            }
+            },
             _ => (), // Nothing to do
         };
     }
@@ -94,10 +100,7 @@ fn destrify(ty: &mut Type) {
 /// Return the owned version of the input.
 fn ownify(ty: &Type) -> Type {
     if let Type::Reference(ref tr) = &ty {
-        if tr
-            .lifetime
-            .as_ref()
-            .map_or(false, |lt| lt.ident == "static")
+        if tr.lifetime.as_ref().map_or(false, |lt| lt.ident == "static")
         {
             // Just a static expectation
             ty.clone()
@@ -116,29 +119,31 @@ fn send_syncify(wc: &mut Option<WhereClause>, bounded_ty: Type) {
         paren_token: None,
         modifier: TraitBoundModifier::None,
         lifetimes: None,
-        path: Path::from(format_ident!("Send")),
+        path: Path::from(format_ident!("Send"))
     }));
     bounds.push(TypeParamBound::Trait(TraitBound {
         paren_token: None,
         modifier: TraitBoundModifier::None,
         lifetimes: None,
-        path: Path::from(format_ident!("Sync")),
+        path: Path::from(format_ident!("Sync"))
     }));
     if wc.is_none() {
         *wc = Some(WhereClause {
             where_token: <Token![where]>::default(),
-            predicates: Punctuated::new(),
+            predicates: Punctuated::new()
         });
     }
-    wc.as_mut()
-        .unwrap()
-        .predicates
-        .push(WherePredicate::Type(PredicateType {
-            lifetimes: None,
-            bounded_ty,
-            colon_token: Default::default(),
-            bounds,
-        }));
+    wc.as_mut().unwrap()
+    .predicates.push(
+        WherePredicate::Type(
+            PredicateType {
+                lifetimes: None,
+                bounded_ty,
+                colon_token: Default::default(),
+                bounds
+            }
+        )
+    );
 }
 
 /// Build a MockFunction.
@@ -146,18 +151,24 @@ fn send_syncify(wc: &mut Option<WhereClause>, bounded_ty: Type) {
 pub(crate) struct Builder<'a> {
     attrs: &'a [Attribute],
     call_levels: Option<usize>,
+    concretize: bool,
     levels: usize,
     parent: Option<&'a Ident>,
     sig: &'a Signature,
     struct_: Option<&'a Ident>,
     struct_generics: Option<&'a Generics>,
     trait_: Option<&'a Ident>,
-    vis: &'a Visibility,
+    vis: &'a Visibility
 }
 
 impl<'a> Builder<'a> {
-    pub fn attrs(&mut self, attrs: &'a [Attribute]) -> &mut Self {
+    pub fn attrs(&mut self, attrs: &'a[Attribute]) -> &mut Self {
         self.attrs = attrs;
+        if attrs.iter()
+            .any(is_concretize)
+        {
+            self.concretize = true;
+        }
         self
     }
 
@@ -170,16 +181,17 @@ impl<'a> Builder<'a> {
         let mut refpredty = Vec::new();
 
         let (mut declosured_generics, declosured_inputs, call_exprs) =
-            declosurefy(&self.sig.generics, &self.sig.inputs);
+            if self.concretize {
+                concretize_args(&self.sig.generics, &self.sig.inputs)
+            } else {
+                declosurefy(&self.sig.generics, &self.sig.inputs)
+            };
+        // TODO: make concretize and declosurefy work for the same function
 
         for fa in declosured_inputs.iter() {
             if let FnArg::Typed(pt) = fa {
                 let argname = (*pt.pat).clone();
-                if pat_is_self(&argname) {
-                    // A weird receiver like `Box<Self>`
-                    is_static = false;
-                    continue;
-                }
+                assert!(!pat_is_self(&argname));
                 let aty = supersuperfy(&pt.ty, self.levels);
                 if let Type::Reference(ref tr) = aty {
                     predexprs.push(quote!(#argname));
@@ -188,7 +200,7 @@ impl<'a> Builder<'a> {
                         and_token: tr.and_token,
                         lifetime: None,
                         mutability: None,
-                        elem: tr.elem.clone(),
+                        elem: tr.elem.clone()
                     });
                     refpredty.push(tr2);
                 } else {
@@ -198,7 +210,7 @@ impl<'a> Builder<'a> {
                         and_token: Token![&](Span::call_site()),
                         lifetime: None,
                         mutability: None,
-                        elem: Box::new(aty.clone()),
+                        elem: Box::new(aty.clone())
                     };
                     refpredty.push(Type::Reference(tr));
                 };
@@ -228,7 +240,8 @@ impl<'a> Builder<'a> {
         let mut return_ref = false;
         let mut return_refmut = false;
         if let Type::Reference(ref tr) = &output {
-            if tr.lifetime.as_ref().map_or(true, |lt| lt.ident != "static") {
+            if tr.lifetime.as_ref().map_or(true, |lt| lt.ident != "static")
+            {
                 if tr.mutability.is_none() {
                     return_ref = true;
                 } else {
@@ -240,29 +253,35 @@ impl<'a> Builder<'a> {
             compile_error(self.sig.span(),
                 "Mockall cannot mock static methods that return non-'static references.  It's unclear what the return value's lifetime should be.");
         }
-        let struct_generics = self.struct_generics.cloned().unwrap_or_default();
+        let struct_generics = self.struct_generics.cloned()
+            .unwrap_or_default();
         let (type_generics, salifetimes, srlifetimes) = split_lifetimes(
             struct_generics.clone(),
             &declosured_inputs,
-            &ReturnType::Type(<Token![->]>::default(), Box::new(owned_output.clone())),
+            &ReturnType::Type(<Token![->]>::default(),
+                              Box::new(owned_output.clone()))
         );
         let srltg = lifetimes_to_generics(&srlifetimes);
         let (call_generics, malifetimes, mrlifetimes) = split_lifetimes(
             declosured_generics,
             &declosured_inputs,
-            &ReturnType::Type(<Token![->]>::default(), Box::new(owned_output.clone())),
+            &ReturnType::Type(<Token![->]>::default(),
+                              Box::new(owned_output.clone()))
         );
         let mrltg = lifetimes_to_generics(&mrlifetimes);
         let cgenerics = merge_generics(&type_generics, &call_generics);
-        let egenerics = merge_generics(&merge_generics(&cgenerics, &srltg), &mrltg);
-        let alifetimes = salifetimes
-            .into_iter()
-            .collect::<HashSet<LifetimeDef>>()
+        let egenerics = merge_generics(
+            &merge_generics(&cgenerics, &srltg),
+            &mrltg);
+        let alifetimes = salifetimes.into_iter()
+            .collect::<HashSet<LifetimeParam>>()
             .union(&malifetimes.into_iter().collect::<HashSet<_>>())
             .cloned()
             .collect();
 
-        let fn_params = egenerics.type_params().map(|tp| tp.ident.clone()).collect();
+        let fn_params = egenerics.type_params()
+            .map(|tp| tp.ident.clone())
+            .collect();
         let call_levels = self.call_levels.unwrap_or(self.levels);
 
         MockFunction {
@@ -273,14 +292,12 @@ impl<'a> Builder<'a> {
             call_exprs,
             call_generics,
             call_vis: expectation_visibility(self.vis, call_levels),
+            concretize: self.concretize,
             egenerics,
             cgenerics,
             fn_params,
             is_static,
-            mod_ident: self
-                .parent
-                .unwrap_or(&Ident::new("FIXME", Span::call_site()))
-                .clone(),
+            mod_ident: self.parent.unwrap_or(&Ident::new("FIXME", Span::call_site())).clone(),
             output,
             owned_output,
             boxed,
@@ -294,7 +311,7 @@ impl<'a> Builder<'a> {
             struct_generics,
             trait_: self.trait_.cloned(),
             type_generics,
-            privmod_vis: expectation_visibility(self.vis, self.levels),
+            privmod_vis: expectation_visibility(self.vis, self.levels)
         }
     }
 
@@ -319,6 +336,7 @@ impl<'a> Builder<'a> {
     pub fn new(sig: &'a Signature, vis: &'a Visibility) -> Self {
         Builder {
             attrs: &[],
+            concretize: false,
             levels: 0,
             call_levels: None,
             parent: None,
@@ -326,7 +344,7 @@ impl<'a> Builder<'a> {
             struct_: None,
             struct_generics: None,
             trait_: None,
-            vis,
+            vis
         }
     }
 
@@ -338,7 +356,7 @@ impl<'a> Builder<'a> {
 
     /// Supply the name of the parent struct, if any
     pub fn struct_(&mut self, ident: &'a Ident) -> &mut Self {
-        self.struct_ = Some(ident);
+        self.struct_= Some(ident);
         self
     }
 
@@ -359,7 +377,7 @@ impl<'a> Builder<'a> {
 pub(crate) struct MockFunction {
     /// Lifetimes of the mocked method that relate to the arguments but not the
     /// return value
-    alifetimes: Punctuated<LifetimeDef, token::Comma>,
+    alifetimes: Punctuated<LifetimeParam, token::Comma>,
     /// Names of the method arguments
     argnames: Vec<Pat>,
     /// Types of the method arguments
@@ -372,6 +390,8 @@ pub(crate) struct MockFunction {
     call_generics: Generics,
     /// Visibility of the mock function itself
     call_vis: Visibility,
+    /// Are we turning generic arguments into concrete trait objects?
+    concretize: bool,
     /// Generics of the Expectation object
     egenerics: Generics,
     /// Generics of the Common object
@@ -413,7 +433,7 @@ pub(crate) struct MockFunction {
     /// Type generics of the mock structure
     type_generics: Generics,
     /// Visibility of the expectation and its methods
-    privmod_vis: Visibility,
+    privmod_vis: Visibility
 }
 
 impl MockFunction {
@@ -431,8 +451,7 @@ impl MockFunction {
             &self.egenerics
         } else {
             &self.call_generics
-        }
-        .split_for_impl();
+        }.split_for_impl();
         let tbf = tg.as_turbofish();
         let name = self.name();
         let desc = self.desc();
@@ -453,7 +472,23 @@ impl MockFunction {
             };
             (&self.call_vis, dead_code)
         };
-        let substruct_obj = if let Some(trait_) = &self.trait_ {
+        // Add #[no_mangle] attribute to preserve the function name
+        // as-is, without mangling, for compatibility with C functions.
+        let no_mangle = if let Some(ref abi) = self.sig.abi {
+            if let Some(ref name) = abi.name {
+                if name.value().ne("Rust") {
+                    quote!(#[no_mangle])
+                } else {
+                    quote!()
+                }
+            } else {
+                // This is the same as extern "C"
+                quote!(#[no_mangle])
+            }
+        } else {
+            quote!()
+        };
+        let substruct_obj: TokenStream = if let Some(trait_) = &self.trait_ {
             let ident = format_ident!("{}_expectations", trait_);
             quote!(#ident.)
         } else {
@@ -478,7 +513,9 @@ impl MockFunction {
                 // Don't add a doc string.  The original is included in #attrs
                 #(#attrs)*
                 #dead_code
+                #no_mangle
                 #vis #sig {
+                    use ::mockall::{ViaDebug, ViaNothing};
                     let no_match_msg = #no_match_msg;
                     #deref {
                         let __mockall_guard = #outer_mod_path::EXPECTATIONS
@@ -489,7 +526,7 @@ impl MockFunction {
                          * generic parameters with UnwindSafe
                          */
                         /* std::panic::catch_unwind(|| */
-                        __mockall_guard.#call#tbf(#(#call_exprs,)*)
+                        __mockall_guard.#call #tbf(#(#call_exprs,)*)
                         /*)*/
                     }.expect(&no_match_msg)
                 }
@@ -499,9 +536,11 @@ impl MockFunction {
                 // Don't add a doc string.  The original is included in #attrs
                 #(#attrs)*
                 #dead_code
+                #no_mangle
                 #vis #sig {
+                    use ::mockall::{ViaDebug, ViaNothing};
                     let no_match_msg = #no_match_msg;
-                    #deref self.#substruct_obj #name.#call#tbf(#(#call_exprs,)*)
+                    #deref self.#substruct_obj #name.#call #tbf(#(#call_exprs,)*)
                     .expect(&no_match_msg)
                 }
 
@@ -511,7 +550,9 @@ impl MockFunction {
 
     /// Return this method's contribution to its parent's checkpoint method
     pub fn checkpoint(&self) -> impl ToTokens {
-        let attrs = AttrFormatter::new(&self.attrs).doc(false).format();
+        let attrs = AttrFormatter::new(&self.attrs)
+            .doc(false)
+            .format();
         let inner_mod_ident = self.inner_mod_ident();
         if self.is_static {
             quote!(
@@ -537,13 +578,13 @@ impl MockFunction {
     // Supplying modname is an unfortunately hack.  Ideally MockFunction
     // wouldn't need to know that.
     pub fn context_fn(&self, modname: Option<&Ident>) -> impl ToTokens {
-        let attrs = AttrFormatter::new(&self.attrs).doc(false).format();
-        let context_docstr = format!(
-            "Create a [`Context`]({}{}/struct.Context.html) for mocking the `{}` method",
-            modname.map(|m| format!("{}/", m)).unwrap_or_default(),
+        let attrs = AttrFormatter::new(&self.attrs)
+            .doc(false)
+            .format();
+        let context_docstr = format!("Create a [`Context`]({}{}/struct.Context.html) for mocking the `{}` method",
+            modname.map(|m| format!("{m}/")).unwrap_or_default(),
             self.inner_mod_ident(),
-            self.name()
-        );
+            self.name());
         let context_ident = format_ident!("{}_context", self.name());
         let (_, tg, _) = self.type_generics.split_for_impl();
         let outer_mod_path = self.outer_mod_path(modname);
@@ -567,8 +608,8 @@ impl MockFunction {
             format!("{}::{}", self.mod_ident, self.sig.ident)
         };
         let fields = vec!["{:?}"; argnames.len()].join(", ");
-        let fstr = format!("{}({})", name, fields);
-        quote!(std::format!(#fstr, #(::mockall::MaybeDebugger(&#argnames)),*))
+        let fstr = format!("{name}({fields})");
+        quote!(std::format!(#fstr, #((&&::mockall::ArgPrinter(&#argnames)).debug_string()),*))
     }
 
     /// Generate code for the expect_ method
@@ -581,18 +622,21 @@ impl MockFunction {
     ///                 trait impl.  e.g. The `T` in `impl Foo for Bar<T>`.
     // Supplying modname is an unfortunately hack.  Ideally MockFunction
     // wouldn't need to know that.
-    pub fn expect(&self, modname: &Ident, self_args: Option<&PathArguments>) -> impl ToTokens {
-        let attrs = AttrFormatter::new(&self.attrs).doc(false).format();
+    pub fn expect(&self, modname: &Ident, self_args: Option<&PathArguments>)
+        -> impl ToTokens
+    {
+        let attrs = AttrFormatter::new(&self.attrs)
+            .doc(false)
+            .format();
         let name = self.name();
-        let expect_ident = format_ident!("expect_{}", &name);
+        let expect_ident = format_ident!("expect_{}", name);
         let expectation_obj = self.expectation_obj(self_args);
         let funcname = &self.sig.ident;
         let (_, tg, _) = if self.is_method_generic() {
             &self.egenerics
         } else {
             &self.call_generics
-        }
-        .split_for_impl();
+        }.split_for_impl();
         let (ig, _, wc) = self.call_generics.split_for_impl();
         let mut wc = wc.cloned();
         if self.is_method_generic() && (self.return_ref || self.return_refmut) {
@@ -605,23 +649,19 @@ impl MockFunction {
 
         #[cfg(not(feature = "nightly_derive"))]
         let must_use = quote!(#[must_use =
-            "Must set return value when not using the \"nightly\" feature"
-        ]);
+                "Must set return value when not using the \"nightly\" feature"
+            ]);
         #[cfg(feature = "nightly_derive")]
         let must_use = quote!();
 
         let substruct_obj = if let Some(trait_) = &self.trait_ {
-            let ident = format_ident!("{}_expectations", trait_);
+            let ident = format_ident!("{trait_}_expectations");
             quote!(#ident.)
         } else {
             quote!()
         };
-        let docstr = format!(
-            "Create an [`Expectation`]({}/{}/struct.Expectation.html) for mocking the `{}` method",
-            modname,
-            self.inner_mod_ident(),
-            funcname
-        );
+        let docstr = format!("Create an [`Expectation`]({}/{}/struct.Expectation.html) for mocking the `{}` method",
+            modname, self.inner_mod_ident(), funcname);
         quote!(
             #must_use
             #[doc = #docstr]
@@ -630,13 +670,15 @@ impl MockFunction {
                -> &mut #modname::#expectation_obj
                #wc
             {
-                self.#substruct_obj #name.expect#tbf()
+                self.#substruct_obj #name.expect #tbf()
             }
         )
     }
 
     /// Return the name of this function's expecation object
-    fn expectation_obj(&self, self_args: Option<&PathArguments>) -> impl ToTokens {
+    fn expectation_obj(&self, self_args: Option<&PathArguments>)
+        -> impl ToTokens
+    {
         let inner_mod_ident = self.inner_mod_ident();
         if let Some(PathArguments::AngleBracketed(abga)) = self_args {
             // staticize any lifetimes that might be present in the Expectation
@@ -648,10 +690,8 @@ impl MockFunction {
                 let la = GenericArgument::Lifetime(lt);
                 abga2.args.insert(0, la);
             }
-            assert!(
-                !self.is_method_generic(),
-                "specific impls with generic methods are TODO"
-            );
+            assert!(!self.is_method_generic(),
+                "specific impls with generic methods are TODO");
             quote!(#inner_mod_ident::Expectation #abga2)
         } else {
             // staticize any lifetimes.  This is necessary for methods that
@@ -675,7 +715,9 @@ impl MockFunction {
 
     pub fn field_definition(&self, modname: Option<&Ident>) -> TokenStream {
         let name = self.name();
-        let attrs = AttrFormatter::new(&self.attrs).doc(false).format();
+        let attrs = AttrFormatter::new(&self.attrs)
+            .doc(false)
+            .format();
         let expectations_obj = &self.expectations_obj();
         if self.is_method_generic() {
             quote!(#(#attrs)* #name: #modname::#expectations_obj)
@@ -702,44 +744,37 @@ impl MockFunction {
         if self.alifetimes.is_empty() {
             None
         } else {
+            let lifetimes = lifetimes_to_generic_params(&self.alifetimes);
             Some(BoundLifetimes {
-                lifetimes: self.alifetimes.clone(),
+                lifetimes,
                 lt_token: <Token![<]>::default(),
                 gt_token: <Token![>]>::default(),
-                ..Default::default()
+                .. Default::default()
             })
         }
     }
 
     fn is_expectation_generic(&self) -> bool {
-        self.egenerics
-            .params
-            .iter()
-            .any(|p| matches!(p, GenericParam::Type(_)))
-            || self.egenerics.where_clause.is_some()
+        self.egenerics.params.iter().any(|p| {
+            matches!(p, GenericParam::Type(_))
+        }) || self.egenerics.where_clause.is_some()
     }
 
     /// Is the mock method generic (as opposed to a non-generic method of a
     /// generic mock struct)?
     pub fn is_method_generic(&self) -> bool {
-        self.call_generics
-            .params
-            .iter()
-            .any(|p| matches!(p, GenericParam::Type(_)))
-            || self.call_generics.where_clause.is_some()
+        self.call_generics.params.iter().any(|p| {
+            matches!(p, GenericParam::Type(_))
+        }) || self.call_generics.where_clause.is_some()
     }
 
     fn outer_mod_path(&self, modname: Option<&Ident>) -> Path {
         let mut path = if let Some(m) = modname {
             Path::from(PathSegment::from(m.clone()))
         } else {
-            Path {
-                leading_colon: None,
-                segments: Punctuated::new(),
-            }
+            Path { leading_colon: None, segments: Punctuated::new() }
         };
-        path.segments
-            .push(PathSegment::from(self.inner_mod_ident()));
+        path.segments.push(PathSegment::from(self.inner_mod_ident()));
         path
     }
 
@@ -757,48 +792,49 @@ impl MockFunction {
 
     /// Generate code for this function's private module
     pub fn priv_module(&self) -> impl ToTokens {
-        let attrs = AttrFormatter::new(&self.attrs).doc(false).format();
-        let common = &Common { f: self };
-        let context = &Context { f: self };
+        let attrs = AttrFormatter::new(&self.attrs)
+            .doc(false)
+            .format();
+        let common = &Common{f: self};
+        let context = &Context{f: self};
         let expectation: Box<dyn ToTokens> = if self.return_ref {
-            Box::new(RefExpectation { f: self })
+            Box::new(RefExpectation{f: self})
         } else if self.return_refmut {
-            Box::new(RefMutExpectation { f: self })
+            Box::new(RefMutExpectation{f: self})
         } else {
-            Box::new(StaticExpectation { f: self })
+            Box::new(StaticExpectation{f: self})
         };
         let expectations: Box<dyn ToTokens> = if self.return_ref {
-            Box::new(RefExpectations { f: self })
+            Box::new(RefExpectations{f: self})
         } else if self.return_refmut {
-            Box::new(RefMutExpectations { f: self })
+            Box::new(RefMutExpectations{f: self})
         } else {
-            Box::new(StaticExpectations { f: self })
+            Box::new(StaticExpectations{f: self})
         };
-        let generic_expectations = GenericExpectations { f: self };
+        let generic_expectations = GenericExpectations{f: self};
         let guard: Box<dyn ToTokens> = if self.is_expectation_generic() {
-            Box::new(GenericExpectationGuard { f: self })
+            Box::new(GenericExpectationGuard{f: self})
         } else {
-            Box::new(ConcreteExpectationGuard { f: self })
+            Box::new(ConcreteExpectationGuard{f: self})
         };
-        let matcher = &Matcher { f: self };
+        let matcher = &Matcher{f: self};
         let std_mutexguard = if self.is_static {
-            quote!(
-                use std::sync::MutexGuard;
-            )
+            quote!(use ::std::sync::MutexGuard;)
         } else {
             quote!()
         };
         let inner_mod_ident = self.inner_mod_ident();
         let rfunc: Box<dyn ToTokens> = if self.return_ref {
-            Box::new(RefRfunc { f: self })
+            Box::new(RefRfunc{f: self})
         } else if self.return_refmut {
-            Box::new(RefMutRfunc { f: self })
+            Box::new(RefMutRfunc{f: self})
         } else {
-            Box::new(StaticRfunc { f: self })
+            Box::new(StaticRfunc{f: self})
         };
         quote!(
             #(#attrs)*
             #[allow(missing_docs)]
+            #[allow(clippy::too_many_arguments)]
             pub mod #inner_mod_ident {
                 use super::*;
                 use ::mockall::CaseTreeExt;
@@ -825,7 +861,7 @@ impl MockFunction {
 
 /// Holds parts of the expectation that are common for all output types
 struct Common<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for Common<'a> {
@@ -838,24 +874,35 @@ impl<'a> ToTokens for Common<'a> {
         let lg = lifetimes_to_generics(&self.f.alifetimes);
         let refpredty = &self.f.refpredty;
         let with_generics_idents = (0..self.f.predty.len())
-            .map(|i| format_ident!("MockallMatcher{}", i))
+            .map(|i| format_ident!("MockallMatcher{i}"))
             .collect::<Vec<_>>();
-        let with_generics = with_generics_idents
-            .iter()
+        let with_generics = with_generics_idents.iter()
             .zip(self.f.predty.iter())
-            .map(|(id, mt)| quote!(#id: #hrtb ::mockall::Predicate<#mt> + Send + 'static, ))
-            .collect::<TokenStream>();
-        let with_args = self
-            .f
-            .argnames
-            .iter()
+            .map(|(id, mt)|
+                quote!(#id: #hrtb ::mockall::Predicate<#mt> + Send + 'static, )
+            ).collect::<TokenStream>();
+        let with_args = self.f.argnames.iter()
             .zip(with_generics_idents.iter())
             .map(|(argname, id)| quote!(#argname: #id, ))
             .collect::<TokenStream>();
-        let boxed_withargs = argnames
-            .iter()
+        let boxed_withargs = argnames.iter()
             .map(|aa| quote!(Box::new(#aa), ))
             .collect::<TokenStream>();
+        let with_method = if self.f.concretize {
+            quote!(
+                // No `with` method when concretizing generics
+            )
+        } else {
+            quote!(
+                fn with<#with_generics>(&mut self, #with_args)
+                    {
+                        let mut __mockall_guard = self.matcher.lock().unwrap();
+                        *__mockall_guard.deref_mut() =
+                            Matcher::Pred(Box::new((#boxed_withargs)));
+                    }
+            )
+        };
+
         quote!(
             /// Holds the stuff that is independent of the output type
             struct Common #ig #wc {
@@ -927,12 +974,7 @@ impl<'a> ToTokens for Common<'a> {
                     self.times.times(__mockall_r)
                 }
 
-                fn with<#with_generics>(&mut self, #with_args)
-                {
-                    let mut __mockall_guard = self.matcher.lock().unwrap();
-                    *__mockall_guard.deref_mut() =
-                        Matcher::Pred(Box::new((#boxed_withargs)));
-                }
+                #with_method
 
                 fn withf<MockallF>(&mut self, __mockall_f: MockallF)
                     where MockallF: #hrtb Fn(#( #refpredty, )*)
@@ -992,7 +1034,7 @@ impl<'a> ToTokens for Common<'a> {
 
 /// Generates methods that are common for all Expectation types
 struct CommonExpectationMethods<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for CommonExpectationMethods<'a> {
@@ -1002,21 +1044,36 @@ impl<'a> ToTokens for CommonExpectationMethods<'a> {
         let lg = lifetimes_to_generics(&self.f.alifetimes);
         let predty = &self.f.predty;
         let with_generics_idents = (0..self.f.predty.len())
-            .map(|i| format_ident!("MockallMatcher{}", i))
+            .map(|i| format_ident!("MockallMatcher{i}"))
             .collect::<Vec<_>>();
-        let with_generics = with_generics_idents
-            .iter()
+        let with_generics = with_generics_idents.iter()
             .zip(self.f.predty.iter())
-            .map(|(id, mt)| quote!(#id: #hrtb ::mockall::Predicate<#mt> + Send + 'static, ))
-            .collect::<TokenStream>();
-        let with_args = self
-            .f
-            .argnames
-            .iter()
+            .map(|(id, mt)|
+                quote!(#id: #hrtb ::mockall::Predicate<#mt> + Send + 'static, )
+            ).collect::<TokenStream>();
+        let with_args = self.f.argnames.iter()
             .zip(with_generics_idents.iter())
             .map(|(argname, id)| quote!(#argname: #id, ))
             .collect::<TokenStream>();
         let v = &self.f.privmod_vis;
+        let with_method = if self.f.concretize {
+            quote!(
+                // No `with` method when concretizing generics
+            )
+        } else {
+            quote!(
+                /// Set matching criteria for this Expectation.
+                ///
+                /// The matching predicate can be anything implemening the
+                /// [`Predicate`](../../../mockall/trait.Predicate.html) trait.  Only
+                /// one matcher can be set per `Expectation` at a time.
+                #v fn with<#with_generics>(&mut self, #with_args) -> &mut Self
+                {
+                    self.common.with(#(#argnames, )*);
+                    self
+                }
+            )
+        };
         quote!(
             /// Add this expectation to a
             /// [`Sequence`](../../../mockall/struct.Sequence.html).
@@ -1072,16 +1129,7 @@ impl<'a> ToTokens for CommonExpectationMethods<'a> {
                 self
             }
 
-            /// Set matching crieteria for this Expectation.
-            ///
-            /// The matching predicate can be anything implemening the
-            /// [`Predicate`](../../../mockall/trait.Predicate.html) trait.  Only
-            /// one matcher can be set per `Expectation` at a time.
-            #v fn with<#with_generics>(&mut self, #with_args) -> &mut Self
-            {
-                self.common.with(#(#argnames, )*);
-                self
-            }
+            #with_method
 
             /// Set a matching function for this Expectation.
             ///
@@ -1104,15 +1152,14 @@ impl<'a> ToTokens for CommonExpectationMethods<'a> {
                 self.common.withf_st(__mockall_f);
                 self
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 /// Holds the moethods of the Expectations object that are common for all
 /// Expectation types
 struct CommonExpectationsMethods<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for CommonExpectationsMethods<'a> {
@@ -1151,14 +1198,13 @@ impl<'a> ToTokens for CommonExpectationsMethods<'a> {
                     Expectations(Vec::new())
                 }
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 /// The ExpectationGuard structure for static methods with no generic types
 struct ExpectationGuardCommonMethods<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for ExpectationGuardCommonMethods<'a> {
@@ -1185,21 +1231,31 @@ impl<'a> ToTokens for ExpectationGuardCommonMethods<'a> {
         let output = &self.f.output;
         let predty = &self.f.predty;
         let with_generics_idents = (0..self.f.predty.len())
-            .map(|i| format_ident!("MockallMatcher{}", i))
+            .map(|i| format_ident!("MockallMatcher{i}"))
             .collect::<Vec<_>>();
-        let with_generics = with_generics_idents
-            .iter()
+        let with_generics = with_generics_idents.iter()
             .zip(self.f.predty.iter())
-            .map(|(id, mt)| quote!(#id: #hrtb ::mockall::Predicate<#mt> + Send + 'static, ))
-            .collect::<TokenStream>();
-        let with_args = self
-            .f
-            .argnames
-            .iter()
+            .map(|(id, mt)|
+                quote!(#id: #hrtb ::mockall::Predicate<#mt> + Send + 'static, )
+            ).collect::<TokenStream>();
+        let with_args = self.f.argnames.iter()
             .zip(with_generics_idents.iter())
             .map(|(argname, id)| quote!(#argname: #id, ))
             .collect::<TokenStream>();
         let v = &self.f.privmod_vis;
+        let with_method = if self.f.concretize {
+            quote!()
+        } else {
+                quote!(
+                /// Just like
+                /// [`Expectation::with`](struct.Expectation.html#method.with)
+                #v fn with<#with_generics> (&mut self, #with_args)
+                    -> &mut Expectation #tg
+                {
+                    #expectations.0[self.i].with(#(#argnames, )*)
+                }
+            )
+        };
         quote!(
             /// Just like
             /// [`Expectation::in_sequence`](struct.Expectation.html#method.in_sequence)
@@ -1292,13 +1348,7 @@ impl<'a> ToTokens for ExpectationGuardCommonMethods<'a> {
                 #expectations.0[self.i].times(__mockall_r)
             }
 
-            /// Just like
-            /// [`Expectation::with`](struct.Expectation.html#method.with)
-            #v fn with<#with_generics> (&mut self, #with_args)
-                -> &mut Expectation #tg
-            {
-                #expectations.0[self.i].with(#(#argnames, )*)
-            }
+            #with_method
 
             /// Just like
             /// [`Expectation::withf`](struct.Expectation.html#method.withf)
@@ -1319,14 +1369,13 @@ impl<'a> ToTokens for ExpectationGuardCommonMethods<'a> {
             {
                 #expectations.0[self.i].withf_st(__mockall_f)
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 /// The ExpectationGuard structure for static methods with no generic types
 struct ConcreteExpectationGuard<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for ConcreteExpectationGuard<'a> {
@@ -1335,9 +1384,11 @@ impl<'a> ToTokens for ConcreteExpectationGuard<'a> {
             return;
         }
 
-        let common_methods = ExpectationGuardCommonMethods { f: self.f };
+        let common_methods = ExpectationGuardCommonMethods{f: self.f};
         let (_, tg, _) = self.f.egenerics.split_for_impl();
-        let ltdef = LifetimeDef::new(Lifetime::new("'__mockall_lt", Span::call_site()));
+        let ltdef = LifetimeParam::new(
+            Lifetime::new("'__mockall_lt", Span::call_site())
+        );
         let mut e_generics = self.f.egenerics.clone();
         e_generics.lt_token.get_or_insert(<Token![<]>::default());
         e_generics.params.push(GenericParam::Lifetime(ltdef));
@@ -1385,14 +1436,13 @@ impl<'a> ToTokens for ConcreteExpectationGuard<'a> {
 
                 #common_methods
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 /// The ExpectationGuard structure for static methods with generic types
 struct GenericExpectationGuard<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for GenericExpectationGuard<'a> {
@@ -1401,10 +1451,12 @@ impl<'a> ToTokens for GenericExpectationGuard<'a> {
             return;
         }
 
-        let common_methods = ExpectationGuardCommonMethods { f: self.f };
+        let common_methods = ExpectationGuardCommonMethods{f: self.f};
         let (_, tg, _) = self.f.egenerics.split_for_impl();
         let keyid = gen_keyid(&self.f.egenerics);
-        let ltdef = LifetimeDef::new(Lifetime::new("'__mockall_lt", Span::call_site()));
+        let ltdef = LifetimeParam::new(
+            Lifetime::new("'__mockall_lt", Span::call_site())
+        );
         let mut egenerics = self.f.egenerics.clone();
         egenerics.lt_token.get_or_insert(<Token![<]>::default());
         egenerics.params.push(GenericParam::Lifetime(ltdef));
@@ -1452,15 +1504,14 @@ impl<'a> ToTokens for GenericExpectationGuard<'a> {
 
                 #common_methods
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 /// Generates Context, which manages the context for expectations of static
 /// methods.
 struct Context<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for Context<'a> {
@@ -1469,7 +1520,9 @@ impl<'a> ToTokens for Context<'a> {
             return;
         }
 
-        let ltdef = LifetimeDef::new(Lifetime::new("'__mockall_lt", Span::call_site()));
+        let ltdef = LifetimeParam::new(
+            Lifetime::new("'__mockall_lt", Span::call_site())
+        );
         let mut egenerics = self.f.egenerics.clone();
         egenerics.lt_token.get_or_insert(<Token![<]>::default());
         egenerics.params.push(GenericParam::Lifetime(ltdef));
@@ -1477,21 +1530,20 @@ impl<'a> ToTokens for Context<'a> {
         let (_, e_tg, _) = egenerics.split_for_impl();
         let (ty_ig, ty_tg, ty_wc) = self.f.type_generics.split_for_impl();
         let mut meth_generics = self.f.call_generics.clone();
-        let ltdef = LifetimeDef::new(Lifetime::new("'__mockall_lt", Span::call_site()));
+        let ltdef = LifetimeParam::new(
+            Lifetime::new("'__mockall_lt", Span::call_site())
+        );
         meth_generics.params.push(GenericParam::Lifetime(ltdef));
         let (meth_ig, _meth_tg, meth_wc) = meth_generics.split_for_impl();
-        let ctx_fn_params = self
-            .f
-            .struct_generics
-            .type_params()
+        let ctx_fn_params = self.f.struct_generics.type_params()
             .map(|tp| tp.ident.clone())
-            .collect::<Punctuated<Ident, Token![,]>>();
+            .collect::<Punctuated::<Ident, Token![,]>>();
         let v = &self.f.privmod_vis;
 
         #[cfg(not(feature = "nightly_derive"))]
         let must_use = quote!(#[must_use =
-            "Must set return value when not using the \"nightly\" feature"
-        ]);
+                "Must set return value when not using the \"nightly\" feature"
+            ]);
         #[cfg(feature = "nightly_derive")]
         let must_use = quote!();
 
@@ -1541,52 +1593,76 @@ impl<'a> ToTokens for Context<'a> {
             }
             impl #ty_ig Drop for Context #ty_tg #ty_wc {
                 fn drop(&mut self) {
-                    Self::do_checkpoint()
+                    if ::std::thread::panicking() {
+                        // Drain all expectations so other tests can run with a
+                        // blank slate.  But ignore errors so we don't
+                        // double-panic.
+                        let _ = EXPECTATIONS
+                            .lock()
+                            .map(|mut g| g.checkpoint().collect::<Vec<_>>());
+                    } else {
+                        // Verify expectations are satisfied
+                        Self::do_checkpoint();
+                    }
                 }
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 struct Matcher<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for Matcher<'a> {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         let (ig, tg, wc) = self.f.cgenerics.split_for_impl();
         let argnames = &self.f.argnames;
-        let braces = argnames.iter().fold(String::new(), |mut acc, _argname| {
-            if acc.is_empty() {
-                acc.push_str("{}");
-            } else {
-                acc.push_str(", {}");
-            }
-            acc
-        });
+        let braces = argnames.iter()
+            .fold(String::new(), |mut acc, _argname| {
+                if acc.is_empty() {
+                    acc.push_str("{}");
+                } else {
+                    acc.push_str(", {}");
+                }
+                acc
+            });
         let fn_params = &self.f.fn_params;
         let hrtb = self.f.hrtb();
         let indices = (0..argnames.len())
-            .map(|i| syn::Index::from(i))
-            .collect::<Vec<_>>();
+            .map(|i| {
+                syn::Index::from(i)
+            }).collect::<Vec<_>>();
         let lg = lifetimes_to_generics(&self.f.alifetimes);
-        let pred_matches = argnames
-            .iter()
-            .enumerate()
+        let pred_matches = argnames.iter().enumerate()
             .map(|(i, argname)| {
                 let idx = syn::Index::from(i);
                 quote!(__mockall_pred.#idx.eval(#argname),)
-            })
-            .collect::<TokenStream>();
-        let preds = self
-            .f
-            .predty
-            .iter()
+            }).collect::<TokenStream>();
+        let preds = if self.f.concretize {
+            quote!(())
+        } else {
+            self.f.predty.iter()
             .map(|t| quote!(Box<dyn #hrtb ::mockall::Predicate<#t> + Send>,))
-            .collect::<TokenStream>();
+            .collect::<TokenStream>()
+        };
         let predty = &self.f.predty;
         let refpredty = &self.f.refpredty;
+        let predmatches_body = if self.f.concretize {
+            quote!()
+        } else {
+            quote!(Matcher::Pred(__mockall_pred) => [#pred_matches].iter().all(|__mockall_x| *__mockall_x),)
+        };
+        let preddbg_body = if self.f.concretize {
+            quote!()
+        } else {
+            quote!(
+                Matcher::Pred(__mockall_p) => {
+                    write!(__mockall_fmt, #braces,
+                        #(__mockall_p.#indices,)*)
+                }
+            )
+        };
         quote!(
             enum Matcher #ig #wc {
                 Always,
@@ -1608,10 +1684,7 @@ impl<'a> ToTokens for Matcher<'a> {
                             __mockall_f(#(#argnames, )*),
                         Matcher::FuncSt(__mockall_f) =>
                             (__mockall_f.get())(#(#argnames, )*),
-                        Matcher::Pred(__mockall_pred) =>
-                            [#pred_matches]
-                            .iter()
-                            .all(|__mockall_x| *__mockall_x),
+                        #predmatches_body
                         _ => unreachable!()
                     }
                 }
@@ -1632,21 +1705,17 @@ impl<'a> ToTokens for Matcher<'a> {
                         Matcher::Always => write!(__mockall_fmt, "<anything>"),
                         Matcher::Func(_) => write!(__mockall_fmt, "<function>"),
                         Matcher::FuncSt(_) => write!(__mockall_fmt, "<single threaded function>"),
-                        Matcher::Pred(__mockall_p) => {
-                            write!(__mockall_fmt, #braces,
-                                #(__mockall_p.#indices,)*)
-                        }
+                        #preddbg_body
                         _ => unreachable!(),
                     }
                 }
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 struct RefRfunc<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for RefRfunc<'a> {
@@ -1657,9 +1726,11 @@ impl<'a> ToTokens for RefRfunc<'a> {
         let owned_output = &self.f.owned_output;
 
         #[cfg(not(feature = "nightly_derive"))]
-        let default_err_msg = "Returning default values requires the \"nightly\" feature";
+        let default_err_msg =
+            "Returning default values requires the \"nightly\" feature";
         #[cfg(feature = "nightly_derive")]
-        let default_err_msg = "Can only return default values for types that impl std::Default";
+        let default_err_msg =
+            "Can only return default values for types that impl std::Default";
 
         quote!(
             enum Rfunc #ig #wc {
@@ -1698,13 +1769,12 @@ impl<'a> ToTokens for RefRfunc<'a> {
                                 ::maybe_return_default())
                 }
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 struct RefMutRfunc<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for RefMutRfunc<'a> {
@@ -1718,9 +1788,11 @@ impl<'a> ToTokens for RefMutRfunc<'a> {
         let output = &self.f.output;
 
         #[cfg(not(feature = "nightly_derive"))]
-        let default_err_msg = "Returning default values requires the \"nightly\" feature";
+        let default_err_msg =
+            "Returning default values requires the \"nightly\" feature";
         #[cfg(feature = "nightly_derive")]
-        let default_err_msg = "Can only return default values for types that impl std::Default";
+        let default_err_msg =
+            "Can only return default values for types that impl std::Default";
 
         quote!(
             #[allow(clippy::unused_unit)]
@@ -1787,13 +1859,12 @@ impl<'a> ToTokens for RefMutRfunc<'a> {
                                 ::maybe_return_default())
                 }
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 struct StaticRfunc<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for StaticRfunc<'a> {
@@ -1880,14 +1951,14 @@ impl<'a> ToTokens for StaticRfunc<'a> {
 
 /// An expectation type for functions that take a &self and return a reference
 struct RefExpectation<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for RefExpectation<'a> {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         let argnames = &self.f.argnames;
         let argty = &self.f.argty;
-        let common_methods = CommonExpectationMethods { f: self.f };
+        let common_methods = CommonExpectationMethods{f: self.f};
         let desc = self.f.desc();
         let funcname = self.f.funcname();
         let (ig, tg, wc) = self.f.egenerics.split_for_impl();
@@ -1911,6 +1982,7 @@ impl<'a> ToTokens for RefExpectation<'a> {
                 /// Call this [`Expectation`] as if it were the real method.
                 #v fn call #lg (&self, #(#argnames: #argty, )*) -> #output
                 {
+                    use ::mockall::{ViaDebug, ViaNothing};
                     self.common.call(&#desc);
                     self.rfunc.call().unwrap_or_else(|m| {
                         let desc = std::format!(
@@ -1939,19 +2011,18 @@ impl<'a> ToTokens for RefExpectation<'a> {
                     }
                 }
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 /// For methods that take &mut self and return a reference
 struct RefMutExpectation<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for RefMutExpectation<'a> {
     fn to_tokens(&self, tokens: &mut TokenStream) {
-        let common_methods = CommonExpectationMethods { f: self.f };
+        let common_methods = CommonExpectationMethods{f: self.f};
         let argnames = &self.f.argnames;
         let argty = &self.f.argty;
         let desc = self.f.desc();
@@ -1976,6 +2047,7 @@ impl<'a> ToTokens for RefMutExpectation<'a> {
                 #v fn call_mut #lg (&mut self, #(#argnames: #argty, )*)
                     -> &mut #owned_output
                 {
+                    use ::mockall::{ViaDebug, ViaNothing};
                     self.common.call(&#desc);
                     let desc = std::format!(
                         "{}", self.common.matcher.lock().unwrap());
@@ -2027,19 +2099,18 @@ impl<'a> ToTokens for RefMutExpectation<'a> {
                     }
                 }
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 /// An expectation type for functions return a `'static` value
 struct StaticExpectation<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for StaticExpectation<'a> {
     fn to_tokens(&self, tokens: &mut TokenStream) {
-        let common_methods = CommonExpectationMethods { f: self.f };
+        let common_methods = CommonExpectationMethods{f: self.f};
         let argnames = &self.f.argnames;
         let argty = &self.f.argty;
         let desc = self.f.desc();
@@ -2065,6 +2136,7 @@ impl<'a> ToTokens for StaticExpectation<'a> {
                 #[doc(hidden)]
                 #v fn call #lg (&self, #(#argnames: #argty, )* ) -> #output
                 {
+                    use ::mockall::{ViaDebug, ViaNothing};
                     self.common.call(&#desc);
                     self.rfunc.lock().unwrap().call_mut(#(#argnames, )*)
                         .unwrap_or_else(|message| {
@@ -2201,19 +2273,18 @@ impl<'a> ToTokens for StaticExpectation<'a> {
                     }
                 }
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 /// An collection of RefExpectation's
 struct RefExpectations<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for RefExpectations<'a> {
     fn to_tokens(&self, tokens: &mut TokenStream) {
-        let common_methods = CommonExpectationsMethods { f: self.f };
+        let common_methods = CommonExpectationsMethods{f: self.f};
         let argnames = &self.f.argnames;
         let argty = &self.f.argty;
         let (ig, tg, wc) = self.f.egenerics.split_for_impl();
@@ -2240,19 +2311,18 @@ impl<'a> ToTokens for RefExpectations<'a> {
                 }
 
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 /// An collection of RefMutExpectation's
 struct RefMutExpectations<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for RefMutExpectations<'a> {
     fn to_tokens(&self, tokens: &mut TokenStream) {
-        let common_methods = CommonExpectationsMethods { f: self.f };
+        let common_methods = CommonExpectationsMethods{f: self.f};
         let argnames = &self.f.argnames;
         let argty = &self.f.argty;
         let (ig, tg, wc) = self.f.egenerics.split_for_impl();
@@ -2280,19 +2350,18 @@ impl<'a> ToTokens for RefMutExpectations<'a> {
                 }
 
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 /// An collection of Expectation's for methods returning static values
 struct StaticExpectations<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for StaticExpectations<'a> {
     fn to_tokens(&self, tokens: &mut TokenStream) {
-        let common_methods = CommonExpectationsMethods { f: self.f };
+        let common_methods = CommonExpectationsMethods{f: self.f};
         let argnames = &self.f.argnames;
         let argty = &self.f.argty;
         let (ig, tg, wc) = self.f.egenerics.split_for_impl();
@@ -2319,25 +2388,24 @@ impl<'a> ToTokens for StaticExpectations<'a> {
                 }
 
             }
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 struct GenericExpectations<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for GenericExpectations<'a> {
     fn to_tokens(&self, tokens: &mut TokenStream) {
-        if !self.f.is_expectation_generic() {
+        if ! self.f.is_expectation_generic() {
             return;
         }
-        if !self.f.is_static() && !self.f.is_method_generic() {
+        if ! self.f.is_static() && ! self.f.is_method_generic() {
             return;
         }
 
-        let ge = StaticGenericExpectations { f: self.f };
+        let ge = StaticGenericExpectations{f: self.f};
         let v = &self.f.privmod_vis;
         quote!(
             /// A collection of [`Expectation`](struct.Expectations.html)
@@ -2364,15 +2432,14 @@ impl<'a> ToTokens for GenericExpectations<'a> {
                 }
             }
             #ge
-        )
-        .to_tokens(tokens);
+        ).to_tokens(tokens);
     }
 }
 
 /// Generates methods for GenericExpectations for methods returning static
 /// values
 struct StaticGenericExpectations<'a> {
-    f: &'a MockFunction,
+    f: &'a MockFunction
 }
 
 impl<'a> ToTokens for StaticGenericExpectations<'a> {
@@ -2391,19 +2458,15 @@ impl<'a> ToTokens for StaticGenericExpectations<'a> {
         let output = &self.f.output;
         let v = &self.f.privmod_vis;
         let (call, get, self_, downcast) = if self.f.return_refmut {
-            (
-                format_ident!("call_mut"),
-                format_ident!("get_mut"),
-                quote!(&mut self),
-                format_ident!("downcast_mut"),
-            )
+            (format_ident!("call_mut"),
+             format_ident!("get_mut"),
+             quote!(&mut self),
+             format_ident!("downcast_mut"))
         } else {
-            (
-                format_ident!("call"),
-                format_ident!("get"),
-                quote!(&self),
-                format_ident!("downcast_ref"),
-            )
+            (format_ident!("call"),
+             format_ident!("get"),
+             quote!(&self),
+             format_ident!("downcast_ref"))
         };
         quote!(
             impl #ig ::mockall::AnyExpectations for Expectations #tg #any_wc {}
@@ -2430,7 +2493,7 @@ impl<'a> ToTokens for StaticGenericExpectations<'a> {
                         .expect()
                 }
             }
-        )
-        .to_tokens(tokens)
+        ).to_tokens(tokens)
     }
 }
+
