@@ -10,9 +10,9 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2018"
+edition = "2021"
 name = "mockall_derive"
-version = "0.11.4"
+version = "0.12.1"
 authors = ["Alan Somers <asomers@gmail.com>"]
 description = """
 Procedural macros for Mockall
@@ -25,7 +25,7 @@ keywords = [
     "testing",
 ]
 categories = ["development-tools::testing"]
-license = "MIT/Apache-2.0"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/asomers/mockall"
 
 [package.metadata.release]
@@ -39,13 +39,13 @@ proc-macro = true
 version = "1.0"
 
 [dependencies.proc-macro2]
-version = "1.0"
+version = "1.0.60"
 
 [dependencies.quote]
 version = "1.0"
 
 [dependencies.syn]
-version = "1.0.87"
+version = "2.0.9"
 features = [
     "extra-traits",
     "full",
