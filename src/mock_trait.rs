@@ -1,16 +1,19 @@
 // vim: tw=80
 use proc_macro2::Span;
-use quote::{format_ident, quote, ToTokens};
+use quote::{ToTokens, format_ident, quote};
 use std::{
-    collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
+   collections::hash_map::DefaultHasher,
+   hash::{Hash, Hasher}
 };
-use syn::{spanned::Spanned, *};
+use syn::{
+    *,
+    spanned::Spanned
+};
 
 use crate::{
-    compile_error,
-    mock_function::{self, MockFunction},
     AttrFormatter,
+    mock_function::{self, MockFunction},
+    compile_error
 };
 
 pub(crate) struct MockTrait {
@@ -26,7 +29,7 @@ pub(crate) struct MockTrait {
     /// structname, but might include concrete generic parameters.
     self_path: PathSegment,
     pub types: Vec<ImplItemType>,
-    pub unsafety: Option<Token![unsafe]>,
+    pub unsafety: Option<Token![unsafe]>
 }
 
 impl MockTrait {
@@ -40,11 +43,8 @@ impl MockTrait {
             // multiple traits distinguished only by their path args
             let mut hasher = DefaultHasher::new();
             path_args.hash(&mut hasher);
-            format_ident!(
-                "{}_{}",
-                trait_path.segments.last().unwrap().ident,
-                hasher.finish()
-            )
+            format_ident!("{}_{}", trait_path.segments.last().unwrap().ident,
+                hasher.finish())
         }
     }
 
@@ -59,12 +59,11 @@ impl MockTrait {
     /// * `struct_generics` - Generics of the parent structure
     /// * `impl_`  -    Mockable ItemImpl for a trait
     /// * `vis`     -   Visibility of the struct
-    pub fn new(
-        structname: &Ident,
-        struct_generics: &Generics,
-        impl_: ItemImpl,
-        vis: &Visibility,
-    ) -> Self {
+    pub fn new(structname: &Ident,
+               struct_generics: &Generics,
+               impl_: ItemImpl,
+               vis: &Visibility) -> Self
+    {
         let mut consts = Vec::new();
         let mut methods = Vec::new();
         let mut types = Vec::new();
@@ -76,12 +75,11 @@ impl MockTrait {
         };
         let ss_name = MockTrait::ss_name_priv(&trait_path);
         let self_path = match *impl_.self_ty {
-            Type::Path(mut type_path) => type_path.path.segments.pop().unwrap().into_value(),
+            Type::Path(mut type_path) =>
+                type_path.path.segments.pop().unwrap().into_value(),
             x => {
-                compile_error(
-                    x.span(),
-                    "mockall_derive only supports mocking traits and structs",
-                );
+                compile_error(x.span(),
+                    "mockall_derive only supports mocking traits and structs");
                 PathSegment::from(Ident::new("", Span::call_site()))
             }
         };
@@ -90,10 +88,10 @@ impl MockTrait {
             match ii {
                 ImplItem::Const(iic) => {
                     consts.push(iic);
-                }
-                ImplItem::Method(iim) => {
-                    let mf = mock_function::Builder::new(&iim.sig, vis)
-                        .attrs(&iim.attrs)
+                },
+                ImplItem::Fn(iif) => {
+                    let mf = mock_function::Builder::new(&iif.sig, vis)
+                        .attrs(&iif.attrs)
                         .levels(2)
                         .call_levels(0)
                         .struct_(structname)
@@ -101,12 +99,13 @@ impl MockTrait {
                         .trait_(&ss_name)
                         .build();
                     methods.push(mf);
-                }
+                },
                 ImplItem::Type(iit) => {
                     types.push(iit);
-                }
+                },
                 _ => {
-                    compile_error(ii.span(), "This impl item is not yet supported by MockAll");
+                    compile_error(ii.span(),
+                    "This impl item is not yet supported by MockAll");
                 }
             }
         }
@@ -119,7 +118,7 @@ impl MockTrait {
             trait_path,
             self_path,
             types,
-            unsafety: impl_.unsafety,
+            unsafety: impl_.unsafety
         }
     }
 
@@ -139,20 +138,14 @@ impl MockTrait {
         let (ig, _tg, wc) = self.generics.split_for_impl();
         let consts = &self.consts;
         let path_args = &self.self_path.arguments;
-        let calls = self
-            .methods
-            .iter()
-            .map(|meth| meth.call(Some(modname)))
-            .collect::<Vec<_>>();
-        let contexts = self
-            .methods
-            .iter()
+        let calls = self.methods.iter()
+                .map(|meth| meth.call(Some(modname)))
+                .collect::<Vec<_>>();
+        let contexts = self.methods.iter()
             .filter(|meth| meth.is_static())
             .map(|meth| meth.context_fn(Some(modname)))
             .collect::<Vec<_>>();
-        let expects = self
-            .methods
-            .iter()
+        let expects = self.methods.iter()
             .filter(|meth| !meth.is_static())
             .map(|meth| {
                 if meth.is_method_generic() {
@@ -161,8 +154,7 @@ impl MockTrait {
                 } else {
                     meth.expect(modname, Some(path_args))
                 }
-            })
-            .collect::<Vec<_>>();
+            }).collect::<Vec<_>>();
         let trait_path = &self.trait_path;
         let self_path = &self.self_path;
         let types = &self.types;
